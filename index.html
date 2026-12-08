@@ -1912,7 +1912,22 @@ Valuta la risposta e dammi il prossimo esercizio secondo le regole del sistema. 
     // Un timeout di 25 secondi senza risposta e' quasi sempre un vero problema
     // di connessione (es. modalita' aereo) anche se il browser non lo segnala
     // correttamente - meglio passare al pacchetto offline che ritentare al buio.
-    const isOffline = !navigator.onLine || e.message === 'Failed to fetch' || e.name === 'TypeError' || e.message === t('errTimeout');
+    let isOffline = !navigator.onLine || e.message === 'Failed to fetch' || e.name === 'TypeError' || e.message === t('errTimeout');
+    // Prima di dichiarare "offline" verifichiamo la rete davvero: se il ping
+    // risponde, il problema e' solo una risposta lenta/persa di Gemini (non
+    // l'assenza di connessione) e va trattato come errore transitorio con
+    // ritentativo, coerente con il pallino verde. Se invece e' davvero offline
+    // aggiorniamo subito anche il pallino.
+    let softNetworkFail = false;
+    if(isOffline){
+      if(await quickIsOnline()){
+        isOffline = false;
+        softNetworkFail = true;
+      } else {
+        lastKnownOnline = false;
+        updateConnBadge(false);
+      }
+    }
     if(isOffline && audioPayload){
       // Non si puo' trascrivere un audio senza rete: nessun modo di aggirarlo offline.
       console.error(e);
@@ -1931,7 +1946,7 @@ Valuta la risposta e dammi il prossimo esercizio secondo le regole del sistema. 
       // malformata/troncata, intoppo temporaneo del server) - succede sia al primo
       // caricamento sia quando si corregge una risposta gia' data. Esclude gli
       // errori che un ritentativo non risolverebbe comunque (quota, api key, offline).
-      const isTransient = e.message === t('errParse') || e.message === t('errServer') || e.message === t('errTimeout') || e.message === t('errEmpty');
+      const isTransient = softNetworkFail || e.message === t('errParse') || e.message === t('errServer') || e.message === t('errTimeout') || e.message === t('errEmpty');
       const nonRetryable = e.message === QUOTA_ERROR_MARKER || e.message === t('errApiKey');
       // Al primo avvio (nessun esercizio ancora mostrato) ritentiamo su QUALSIASI
       // errore tranne quota/api-key, perché non c'e' nulla da perdere: l'utente
@@ -1957,7 +1972,7 @@ Valuta la risposta e dammi il prossimo esercizio secondo le regole del sistema. 
         runOfflineFlow(null);
         return;
       }
-      uiState.error = e.message;
+      uiState.error = softNetworkFail ? t('errServer') : e.message;
     }
   }
   uiState.loading = false; render();
