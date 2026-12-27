@@ -544,6 +544,28 @@ const SOUND_KEY = 'nihongo-sound-enabled';
 const THEME_KEY = 'nihongo-theme';
 const TEXTSIZE_KEY = 'nihongo-text-size';
 const FORCE_OFFLINE_KEY = 'nihongo-force-offline';
+const FORCE_QUOTA_DAY_KEY = 'nihongo-force-offline-quota-day'; // giorno (fuso Pacifico) in cui la quota ha forzato l'offline
+function pacificDayStr(){
+  try{
+    return new Intl.DateTimeFormat('en-CA', {timeZone:'America/Los_Angeles', year:'numeric', month:'2-digit', day:'2-digit'}).format(new Date());
+  }catch(e){ return new Date().toISOString().slice(0,10); }
+}
+function markQuotaForcedOffline(){
+  try{ localStorage.setItem(FORCE_QUOTA_DAY_KEY, pacificDayStr()); }catch(e){}
+}
+// Se l'offline era stato forzato dalla quota e da allora e' scattata la mezzanotte
+// Pacifico (reset quota di Google), togliamo il blocco da soli: niente piu'
+// app "incastrata" offline il giorno dopo. Lo switch manuale resta intatto.
+function maybeClearQuotaForce(){
+  let day = null;
+  try{ day = localStorage.getItem(FORCE_QUOTA_DAY_KEY); }catch(e){}
+  if(day && day !== pacificDayStr()){
+    forceOfflineMode = false;
+    try{ localStorage.setItem(FORCE_OFFLINE_KEY, '0'); localStorage.removeItem(FORCE_QUOTA_DAY_KEY); }catch(e){}
+    return true;
+  }
+  return false;
+}
 const VOCAB_COLLAPSE_KEY = 'nihongo-vocab-collapse';
 const LANG_KEY = 'nihongo-ui-lang';
 const MODEL = 'gemini-3.6-flash';
@@ -1718,10 +1740,12 @@ function updateConnBadge(isOnline){
 
 function loadForceOfflinePref(){
   forceOfflineMode = localStorage.getItem(FORCE_OFFLINE_KEY) === '1';
+  maybeClearQuotaForce();
 }
 async function toggleForceOffline(){
   forceOfflineMode = !forceOfflineMode;
   localStorage.setItem(FORCE_OFFLINE_KEY, forceOfflineMode ? '1' : '0');
+  try{ localStorage.removeItem(FORCE_QUOTA_DAY_KEY); }catch(e){}
   updateForceOfflineBtn();
   if(appMode === 'exercise'){
     if(forceOfflineMode) await runOfflineFlow(null);
@@ -1736,6 +1760,12 @@ function updateForceOfflineBtn(){
 }
 
 async function pollConnection(){
+  if(forceOfflineMode && maybeClearQuotaForce()){
+    updateForceOfflineBtn();
+    if(appMode === 'exercise' && state && state.currentExercise && state.currentExercise.offline && !uiState.loading){
+      fetchNext(null);
+    }
+  }
   const isOnline = await quickIsOnline();
   const wasTransition = isOnline !== lastKnownOnline;
   if(wasTransition) lastKnownOnline = isOnline;
@@ -1966,6 +1996,7 @@ Valuta la risposta e dammi il prossimo esercizio secondo le regole del sistema. 
         // messaggio resta leggibile (non un popup che sparisce da solo).
         forceOfflineMode = true;
         localStorage.setItem(FORCE_OFFLINE_KEY, '1');
+        markQuotaForcedOffline();
         updateForceOfflineBtn();
         uiState.error = QUOTA_ERROR_MARKER;
         await loadOfflinePack();
@@ -2395,6 +2426,7 @@ function render(){
     // offline invece di ritentare Gemini e sbattere di nuovo contro la quota.
     forceOfflineMode = true;
     localStorage.setItem(FORCE_OFFLINE_KEY, '1');
+    markQuotaForcedOffline();
     updateForceOfflineBtn();
     uiState.error = null;
     uiState.loading = true; render();
