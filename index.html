@@ -569,6 +569,7 @@ function maybeClearQuotaForce(){
 const VOCAB_COLLAPSE_KEY = 'nihongo-vocab-collapse';
 const LANG_KEY = 'nihongo-ui-lang';
 const MODEL = 'gemini-3.6-flash';
+const RATE_MARKER = 'RATE_LIMITED'; // 429 "al minuto": transitorio, NON e' la quota giornaliera
 const QUOTA_ERROR_MARKER = 'QUOTA_EXCEEDED'; // marcatore interno stabile, mai mostrato: il testo vero (con conto alla rovescia) si calcola al momento di mostrarlo
 
 // Ore e minuti mancanti alla mezzanotte di Los Angeles (dove si resetta la
@@ -623,6 +624,9 @@ const UI_TEXT = {
     errTimeout: "Nessuna risposta da Gemini dopo 25 secondi. Controlla la connessione e riprova.",
     errEmpty: "Risposta vuota da Gemini (possibile blocco safety filter). Riprova.",
     errServer: "Piccolo intoppo temporaneo dal server. Riprova tra un attimo.",
+    errRate: "Troppe richieste in poco tempo: Gemini ci chiede una breve pausa. Riprova tra qualche secondo.",
+    errModel: "Il modello Gemini usato dall'app non è più disponibile. Serve un aggiornamento dell'app: avvisa chi te l'ha data.",
+    errNoNet: "Nessuna connessione: la conversazione richiede internet. Riprova quando sei online.",
     errParse: "Risposta un po' confusa ricevuta, niente di grave. Riprovo automaticamente.",
     errOffline: "Connessione assente. La tua risposta è salvata e verrà inviata automaticamente appena torni online.",
     errOfflineNoPack: "Sei offline e il pacchetto di esercizi offline non è ancora stato scaricato. Apri l'app almeno una volta online per prepararlo.",
@@ -698,6 +702,9 @@ const UI_TEXT = {
     errTimeout: "No response from Gemini after 25 seconds. Check your connection and retry.",
     errEmpty: "Empty response from Gemini (possible safety filter block). Retry.",
     errServer: "Small temporary server hiccup. Try again in a moment.",
+    errRate: "Too many requests in a short time: Gemini asks for a short pause. Try again in a few seconds.",
+    errModel: "The Gemini model used by the app is no longer available. The app needs an update: let whoever gave it to you know.",
+    errNoNet: "No connection: the conversation needs the internet. Try again when you're online.",
     errParse: "Got a slightly confused reply, nothing serious. Retrying automatically.",
     errOffline: "No connection. Your answer is saved and will be sent automatically once you're back online.",
     errOfflineNoPack: "You're offline and the offline exercise pack hasn't been downloaded yet. Open the app at least once online to prepare it.",
@@ -1128,32 +1135,76 @@ function getApiKey(){ return localStorage.getItem(APIKEY_KEY); }
 function setApiKey(k){ localStorage.setItem(APIKEY_KEY, k); apiKey = k; }
 function clearApiKey(){ localStorage.removeItem(APIKEY_KEY); apiKey = null; }
 
+let thinkingLevelEnabled = true; // se l'API rifiutasse il parametro, lo disattiviamo da soli e ripetiamo la chiamata
+
+function apiError(msg, props){
+  const e = new Error(msg);
+  if(props) Object.assign(e, props);
+  return e;
+}
+
 async function callGeminiRaw(userMsg, systemPrompt, extraParts){
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 25000);
   try{
     const parts = [{ text: userMsg }, ...(extraParts || [])];
+    // Gemini 3.x "ragiona" prima di rispondere: di default a livello medio, il che rende
+    // la correzione lenta e puo' consumare il limite di token lasciando il JSON troncato.
+    // Livello "low" = risposte piu' rapide; il tetto di token e' alzato per sicurezza.
+    const generationConfig = { responseMimeType: 'application/json', maxOutputTokens: 6000 };
+    if(thinkingLevelEnabled) generationConfig.thinkingConfig = { thinkingLevel: 'low' };
     const res = await fetch(url, {
       method:'POST',
       headers:{ 'Content-Type':'application/json', 'x-goog-api-key': apiKey },
       body: JSON.stringify({
         system_instruction: { parts: [{ text: systemPrompt }] },
         contents: [{ role:'user', parts }],
-        generationConfig: { responseMimeType: 'application/json', maxOutputTokens: 3000 }
+        generationConfig
       }),
       signal: controller.signal
     });
     if(!res.ok){
       const errText = await res.text();
       console.error('Errore API Gemini (grezzo):', res.status, errText);
-      if(res.status === 429) throw new Error(QUOTA_ERROR_MARKER);
-      if(res.status === 401) throw new Error(t('errApiKey'));
-      throw new Error(t('errServer'));
+      let info = {};
+      try{ info = JSON.parse(errText).error || {}; }catch(parseErr){}
+      const detailsStr = JSON.stringify(info.details || '');
+      const low = ((info.message || errText || '') + ' ' + detailsStr).toLowerCase();
+
+      // Se l'API non accetta il parametro di ragionamento, lo togliamo e ripetiamo una volta.
+      if(res.status === 400 && thinkingLevelEnabled && low.includes('thinking')){
+        thinkingLevelEnabled = false;
+        return callGeminiRaw(userMsg, systemPrompt, extraParts);
+      }
+      if(res.status === 429){
+        const perMinute = /perminute|per minute/.test(low);
+        const perDay = /perday|per day|daily/.test(low);
+        if(perMinute && !perDay){
+          // Limite "al minuto": basta una breve pausa, non e' la quota giornaliera finita.
+          let retryAfter = 10;
+          const m = detailsStr.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/);
+          if(m) retryAfter = Math.ceil(parseFloat(m[1]));
+          throw apiError(RATE_MARKER, { retryAfter });
+        }
+        throw new Error(QUOTA_ERROR_MARKER);
+      }
+      if(res.status === 401 || res.status === 403 ||
+         (res.status === 400 && /api key not valid|api_key_invalid|api key expired|invalid api key/.test(low))){
+        throw apiError(t('errApiKey'), { noRetry: true });
+      }
+      if(res.status === 404) throw apiError(t('errModel'), { noRetry: true });
+      if(res.status >= 500 || res.status === 408) throw new Error(t('errServer')); // transitorio: si ritenta
+      throw apiError(t('errServer'), { noRetry: true }); // altri errori 4xx: ritentare non serve
     }
     const data = await res.json();
-    if(!data.candidates || !data.candidates.length) throw new Error(t('errEmpty'));
-    const text = data.candidates[0].content.parts.map(p => p.text || '').join('');
+    const cand = data.candidates && data.candidates[0];
+    if(!cand || !cand.content || !Array.isArray(cand.content.parts) || !cand.content.parts.length){
+      console.error('Risposta senza contenuto (grezzo):', JSON.stringify(data).slice(0, 800));
+      throw new Error(t('errEmpty'));
+    }
+    if(cand.finishReason === 'MAX_TOKENS') console.warn('Risposta Gemini interrotta per limite di token');
+    const text = cand.content.parts.filter(p => !p.thought).map(p => p.text || '').join('');
     return extractJson(text);
   } catch(e){
     if(e.name === 'AbortError') throw new Error(t('errTimeout'));
@@ -1186,6 +1237,31 @@ REGISTRO OUTPUT: rispondi SEMPRE E SOLO con un oggetto JSON valido, struttura es
 }
 async function callGeminiChat(userMsg, extraParts){
   return callGeminiRaw(userMsg, CHAT_SYSTEM_FOR(), extraParts);
+}
+// Come per gli esercizi: un intoppo transitorio non deve far fallire il messaggio al primo colpo.
+async function callGeminiChatWithRetry(userMsg, extraParts){
+  let lastErr;
+  for(let i = 0; i < 3; i++){
+    try{
+      return await callGeminiChat(userMsg, extraParts);
+    }catch(e){
+      lastErr = e;
+      if(e.message === RATE_MARKER){
+        if(i === 2){ lastErr = new Error(t('errRate')); break; }
+        await new Promise(r => setTimeout(r, Math.min(Math.max(e.retryAfter || 10, 5), 20) * 1000));
+        continue;
+      }
+      const transient = !e.noRetry && (e.message === t('errParse') || e.message === t('errServer') ||
+                                      e.message === t('errTimeout') || e.message === t('errEmpty'));
+      if(!transient) break;
+      await new Promise(r => setTimeout(r, 1200));
+    }
+  }
+  throw lastErr;
+}
+function chatErrorText(e){
+  if(e && e.name === 'TypeError' && /fetch|network|load failed|internet|connection/i.test(e.message || '')) return t('errNoNet');
+  return e && e.message ? e.message : t('errServer');
 }
 
 
@@ -1942,7 +2018,7 @@ Valuta la risposta e dammi il prossimo esercizio secondo le regole del sistema. 
     // Un timeout di 25 secondi senza risposta e' quasi sempre un vero problema
     // di connessione (es. modalita' aereo) anche se il browser non lo segnala
     // correttamente - meglio passare al pacchetto offline che ritentare al buio.
-    let isOffline = !navigator.onLine || e.message === 'Failed to fetch' || e.name === 'TypeError' || e.message === t('errTimeout');
+    let isOffline = !navigator.onLine || e.message === 'Failed to fetch' || (e.name === 'TypeError' && /fetch|network|load failed|internet|connection/i.test(e.message || '')) || e.message === t('errTimeout');
     // Prima di dichiarare "offline" verifichiamo la rete davvero: se il ping
     // risponde, il problema e' solo una risposta lenta/persa di Gemini (non
     // l'assenza di connessione) e va trattato come errore transitorio con
@@ -1972,21 +2048,36 @@ Valuta la risposta e dammi il prossimo esercizio secondo le regole del sistema. 
     } else {
       console.error(e);
 
+      // Limite "al minuto" di Gemini: breve pausa e riprovo da solo, senza dichiarare
+      // finita la quota giornaliera (che forzerebbe l'offline fino a domani).
+      if(e.message === RATE_MARKER){
+        if(autoRetryCount < 2){
+          uiState.error = null;
+          uiState.loading = true; render();
+          const waitMs = Math.min(Math.max(e.retryAfter || 10, 5), 30) * 1000;
+          setTimeout(() => { fetchNext(userAnswer, forceReviewMode, autoRetryCount + 1, audioPayload); }, waitMs);
+          return;
+        }
+        uiState.error = t('errRate');
+        uiState.loading = false; render();
+        return;
+      }
+
       // Retry automatico e silenzioso per gli errori tecnici transitori (risposta
       // malformata/troncata, intoppo temporaneo del server) - succede sia al primo
       // caricamento sia quando si corregge una risposta gia' data. Esclude gli
       // errori che un ritentativo non risolverebbe comunque (quota, api key, offline).
       const isTransient = softNetworkFail || e.message === t('errParse') || e.message === t('errServer') || e.message === t('errTimeout') || e.message === t('errEmpty');
-      const nonRetryable = e.message === QUOTA_ERROR_MARKER || e.message === t('errApiKey');
+      const nonRetryable = !!e.noRetry || e.message === QUOTA_ERROR_MARKER || e.message === t('errApiKey');
       // Al primo avvio (nessun esercizio ancora mostrato) ritentiamo su QUALSIASI
       // errore tranne quota/api-key, perché non c'e' nulla da perdere: l'utente
       // non ha ancora visto niente, meglio un altro tentativo silenzioso che un
       // messaggio d'errore secco appena aperta l'app.
-      const shouldRetry = isTransient || (userAnswer === null && !nonRetryable);
+      const shouldRetry = !e.noRetry && (isTransient || (userAnswer === null && !nonRetryable));
       if(shouldRetry && autoRetryCount < 3){
         uiState.error = null;
         uiState.loading = true; render();
-        setTimeout(() => { fetchNext(userAnswer, forceReviewMode, autoRetryCount + 1); }, 1500);
+        setTimeout(() => { fetchNext(userAnswer, forceReviewMode, autoRetryCount + 1, audioPayload); }, 1500);
         return;
       }
       if(e.message === QUOTA_ERROR_MARKER){
@@ -2040,6 +2131,7 @@ async function sendChatMessage(){
 
   state.chatMessages.push({ role: 'user', text: val });
   saveState();
+  uiState.error = null;
   chatLoading = true;
   render();
 
@@ -2056,7 +2148,7 @@ ${recentTurns}
 Rispondi al messaggio più recente dello studente, continuando la conversazione naturalmente.`;
 
   try{
-    const result = await callGeminiChat(userMsg);
+    const result = await callGeminiChatWithRetry(userMsg);
     state.chatMessages.push({
       role: 'ai',
       text: result.reply_romaji || '',
@@ -2065,7 +2157,7 @@ Rispondi al messaggio più recente dello studente, continuando la conversazione 
     });
     saveState();
   }catch(e){
-    uiState.error = e.message;
+    uiState.error = chatErrorText(e);
     console.error(e);
   }
   chatLoading = false;
@@ -2076,6 +2168,7 @@ Rispondi al messaggio più recente dello studente, continuando la conversazione 
 // chat, senza passare da un testo intermedio da rileggere - Gemini trascrive e
 // risponde in un'unica chiamata.
 async function sendChatAudioMessage(blob, mimeType){
+  uiState.error = null;
   chatLoading = true;
   render();
 
@@ -2094,7 +2187,7 @@ L'ultimo messaggio dello studente è un audio allegato, non testo. Ascoltalo, tr
   try{
     const base64Audio = await blobToBase64(blob);
     const extraParts = [{ inline_data: { mime_type: mimeType || 'audio/webm', data: base64Audio } }];
-    const result = await callGeminiChat(userMsg, extraParts);
+    const result = await callGeminiChatWithRetry(userMsg, extraParts);
     state.chatMessages.push({ role: 'user', text: result.heard_romaji || t('audioNonChiaro') });
     state.chatMessages.push({
       role: 'ai',
@@ -2104,7 +2197,7 @@ L'ultimo messaggio dello studente è un audio allegato, non testo. Ascoltalo, tr
     });
     saveState();
   }catch(e){
-    uiState.error = e.message;
+    uiState.error = chatErrorText(e);
     console.error(e);
   }
   chatLoading = false;
