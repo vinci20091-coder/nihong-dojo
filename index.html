@@ -1171,9 +1171,10 @@ async function callGeminiRaw(userMsg, systemPrompt, extraParts){
       try{ info = JSON.parse(errText).error || {}; }catch(parseErr){}
       const detailsStr = JSON.stringify(info.details || '');
       const low = ((info.message || errText || '') + ' ' + detailsStr).toLowerCase();
+      const detail = 'HTTP ' + res.status + ': ' + String(info.message || errText || '').replace(/\s+/g, ' ').slice(0, 160);
 
       // Se l'API non accetta il parametro di ragionamento, lo togliamo e ripetiamo una volta.
-      if(res.status === 400 && thinkingLevelEnabled && low.includes('thinking')){
+      if(res.status === 400 && thinkingLevelEnabled && !/api key|api_key/.test(low)){
         thinkingLevelEnabled = false;
         return callGeminiRaw(userMsg, systemPrompt, extraParts);
       }
@@ -1191,11 +1192,11 @@ async function callGeminiRaw(userMsg, systemPrompt, extraParts){
       }
       if(res.status === 401 || res.status === 403 ||
          (res.status === 400 && /api key not valid|api_key_invalid|api key expired|invalid api key/.test(low))){
-        throw apiError(t('errApiKey'), { noRetry: true });
+        throw apiError(t('errApiKey'), { noRetry: true, detail });
       }
-      if(res.status === 404) throw apiError(t('errModel'), { noRetry: true });
-      if(res.status >= 500 || res.status === 408) throw new Error(t('errServer')); // transitorio: si ritenta
-      throw apiError(t('errServer'), { noRetry: true }); // altri errori 4xx: ritentare non serve
+      if(res.status === 404) throw apiError(t('errModel'), { noRetry: true, detail });
+      if(res.status >= 500 || res.status === 408) throw apiError(t('errServer'), { detail }); // transitorio: si ritenta
+      throw apiError(t('errServer'), { noRetry: true, detail }); // altri errori 4xx: ritentare non serve
     }
     const data = await res.json();
     const cand = data.candidates && data.candidates[0];
@@ -1261,7 +1262,7 @@ async function callGeminiChatWithRetry(userMsg, extraParts){
 }
 function chatErrorText(e){
   if(e && e.name === 'TypeError' && /fetch|network|load failed|internet|connection/i.test(e.message || '')) return t('errNoNet');
-  return e && e.message ? e.message : t('errServer');
+  return e && e.message ? (e.message + (e.detail ? ' [' + e.detail + ']' : '')) : t('errServer');
 }
 
 
@@ -1764,8 +1765,10 @@ async function bootstrap(){
         clearInterval(watchdog);
         return;
       }
-      if(watchdogChecks > 10){ clearInterval(watchdog); return; } // limite di sicurezza, ~40s
-      if(uiState.loading){
+      if(watchdogChecks > 40){ clearInterval(watchdog); return; } // limite di sicurezza, ~160s
+      // interviene solo se e' fermo davvero: una richiesta dura al massimo 25s e le attese tra
+      // i ritentativi al massimo 30s, quindi oltre 40s senza attivita' significa bloccato.
+      if(uiState.loading && Date.now() - lastFetchActivity > 40000){
         fetchNext(null);
       }
     }, 4000);
@@ -1874,7 +1877,9 @@ document.addEventListener('visibilitychange', () => {
   else stopConnPolling();
 });
 
+let lastFetchActivity = 0; // ultimo istante in cui e' partito/ripartito un tentativo
 async function fetchNext(userAnswer, forceReviewMode, autoRetryCount, audioPayload){
+  lastFetchActivity = Date.now();
   autoRetryCount = autoRetryCount || 0;
   lastAnswerSent = userAnswer;
   lastAudioPayload = audioPayload || null;
@@ -2077,7 +2082,7 @@ Valuta la risposta e dammi il prossimo esercizio secondo le regole del sistema. 
       if(shouldRetry && autoRetryCount < 3){
         uiState.error = null;
         uiState.loading = true; render();
-        setTimeout(() => { fetchNext(userAnswer, forceReviewMode, autoRetryCount + 1, audioPayload); }, 1500);
+        setTimeout(() => { fetchNext(userAnswer, forceReviewMode, autoRetryCount + 1, audioPayload); }, 1500 * (autoRetryCount + 1));
         return;
       }
       if(e.message === QUOTA_ERROR_MARKER){
@@ -2094,7 +2099,7 @@ Valuta la risposta e dammi il prossimo esercizio secondo le regole del sistema. 
         runOfflineFlow(null);
         return;
       }
-      uiState.error = softNetworkFail ? t('errServer') : e.message;
+      uiState.error = softNetworkFail ? t('errServer') : (e.message + (e.detail ? ' [' + e.detail + ']' : ''));
     }
   }
   uiState.loading = false; render();
